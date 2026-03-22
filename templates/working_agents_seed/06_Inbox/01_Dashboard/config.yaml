@@ -1,0 +1,2 @@
+type: cmd
+cmd: "uv run ~/.local/bin/comms tui"

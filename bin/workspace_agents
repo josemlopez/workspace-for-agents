@@ -1,0 +1,1148 @@
+#!/usr/bin/env python3
+"""
+workspace_agents - Agent-based workspace manager using directory convention.
+
+Scans working_agents/ directory tree to auto-discover agents and build tmux sessions.
+
+Convention:
+  Level 1: folders = TABS    (sorted by name -> tab order left to right)
+  Level 2: folders = PANES   (columns, sorted by name -> left to right)
+  Level 3: folders = ROWS    (vertical split within a column)
+
+Commands:
+  workspace_agents              Scan + open (or attach if running)
+  workspace_agents open         Scan directory tree -> build tmux session
+  workspace_agents create       Create default working_agents tree
+  workspace_agents save         Save live session IDs to config.yaml
+  workspace_agents reload       Re-scan tree, diff vs live, apply changes
+  workspace_agents recover      Kill + rebuild from config.yamls (--resume)
+  workspace_agents status       Show all agents and their state
+  workspace_agents help         Show help
+"""
+
+import os
+import sys
+import subprocess
+import hashlib
+import re
+import shutil
+import time
+from pathlib import Path
+from dataclasses import dataclass, field
+from typing import Optional
+
+try:
+    import yaml
+except ImportError:
+    print("PyYAML required: pip install pyyaml")
+    sys.exit(1)
+
+# ── Constants ───────────────────────────────────────────────────────────────
+
+SESSION_NAME = "agents"
+AGENTS_DIR = "working_agents"
+STATE_FILE = ".state"
+SEED_TEMPLATE_DIR = "working_agents_seed"
+WORKSPACE_CONFIG_FILE = "config.yamls"
+
+# Default create layout mapping (source tab -> destination tab)
+DEFAULT_TAB_RENAMES = [
+    ("04_Meta", "01_Alfred"),
+    ("05_Meta2", "02_Picard"),
+    ("03_Deployment", "03_Scotty"),
+    ("02_Developer", "04_Spock"),
+    ("01_Auditor", "05_Threepio"),
+    ("06_Inbox", "06_Inbox"),
+]
+
+# ── Colors ──────────────────────────────────────────────────────────────────
+
+RED = '\033[0;31m'
+GREEN = '\033[0;32m'
+BLUE = '\033[0;34m'
+YELLOW = '\033[1;33m'
+CYAN = '\033[0;36m'
+MAGENTA = '\033[0;35m'
+BOLD = '\033[1m'
+DIM = '\033[2m'
+NC = '\033[0m'
+
+# ── Data structures ─────────────────────────────────────────────────────────
+
+@dataclass
+class Agent:
+    """A single agent with its config."""
+    name: str
+    path: Path
+    config: dict
+    config_hash: str
+
+    @property
+    def type(self) -> str:
+        return self.config.get('type', 'claude')
+
+    @property
+    def session_id(self) -> str:
+        return self.config.get('session_id', '')
+
+    @property
+    def flags(self) -> str:
+        return self.config.get('flags', '')
+
+    @property
+    def cmd(self) -> str:
+        return self.config.get('cmd', '')
+
+    @property
+    def model(self) -> str:
+        return self.config.get('model', '')
+
+
+
+@dataclass
+class Pane:
+    """A pane (column) in a tab. May be a single agent or split into rows."""
+    name: str
+    path: Path
+    agent: Optional[Agent] = None
+    rows: list = field(default_factory=list)
+
+    @property
+    def is_split(self) -> bool:
+        return len(self.rows) > 0
+
+
+@dataclass
+class Tab:
+    """A tab in the tmux session."""
+    name: str
+    path: Path
+    panes: list = field(default_factory=list)
+    persona: str = ""
+
+# ── Helpers ──────────────────────────────────────────────────────────────────
+
+def strip_prefix(name: str) -> str:
+    """Strip numeric prefix: '01_Auditor' -> 'Auditor'"""
+    match = re.match(r'^\d+_(.+)$', name)
+    return match.group(1) if match else name
+
+
+def extract_persona(tab_path: Path) -> str:
+    """Extract persona name from tab CLAUDE.md first heading.
+
+    Expects format: '# Persona — Role' (e.g., '# Threepio — Auditor').
+    Returns persona name or empty string if not found.
+    """
+    claude_md = tab_path / 'CLAUDE.md'
+    if not claude_md.exists():
+        return ""
+    try:
+        with open(claude_md) as f:
+            first_line = f.readline().strip()
+        m = re.match(r'^#\s+(\w+)\s+[—–\-]', first_line)
+        return m.group(1) if m else ""
+    except Exception:
+        return ""
+
+
+def find_project_root() -> Path:
+    """Find git project root."""
+    try:
+        result = subprocess.run(
+            ['git', 'rev-parse', '--show-toplevel'],
+            capture_output=True, text=True, timeout=5
+        )
+        if result.returncode == 0:
+            return Path(result.stdout.strip())
+    except Exception:
+        pass
+    return Path.cwd()
+
+
+def default_session_name(project_dir: Path) -> str:
+    """Derive a default tmux session name from project directory."""
+    slug = re.sub(r'[^a-z0-9]+', '_', project_dir.name.lower()).strip('_')
+    if not slug:
+        return "agents"
+    return f"agents_{slug}"
+
+
+def resolve_workspace_paths(command: str):
+    """Resolve project_dir and working_agents dir from current directory."""
+    cwd = Path.cwd()
+
+    if command == 'create':
+        if cwd.name == AGENTS_DIR:
+            return cwd.parent, cwd
+        return cwd, cwd / AGENTS_DIR
+
+    if cwd.name == AGENTS_DIR:
+        project_dir, agents_dir = cwd.parent, cwd
+    else:
+        project_dir, agents_dir = cwd, cwd / AGENTS_DIR
+
+    if not agents_dir.is_dir():
+        print(f"{RED}No {AGENTS_DIR}/ found in current directory: {cwd}{NC}")
+        print(f"Run this command from a folder that contains {AGENTS_DIR}/.")
+        sys.exit(1)
+
+    return project_dir, agents_dir
+
+
+def load_tmux_session_name(agents_dir: Path) -> str:
+    """Load tmux session name from working_agents/config.yamls."""
+    cfg_path = agents_dir / WORKSPACE_CONFIG_FILE
+    if not cfg_path.is_file():
+        print(f"{RED}Missing workspace config:{NC} {cfg_path}")
+        print(
+            f"Create {WORKSPACE_CONFIG_FILE} in {AGENTS_DIR}/ with:\n"
+            f"  tmux_session: agents_your_workspace"
+        )
+        sys.exit(1)
+
+    cfg = read_config(cfg_path)
+    if not isinstance(cfg, dict):
+        print(f"{RED}Invalid YAML in {cfg_path}{NC}")
+        sys.exit(1)
+
+    session_name = str(cfg.get('tmux_session', '')).strip()
+    if not session_name:
+        print(f"{RED}Missing 'tmux_session' in {cfg_path}{NC}")
+        print("Expected:\n  tmux_session: agents_your_workspace")
+        sys.exit(1)
+
+    if re.search(r'\s', session_name):
+        print(f"{RED}Invalid tmux_session (contains whitespace):{NC} {session_name!r}")
+        sys.exit(1)
+
+    return session_name
+
+
+def file_hash(path: Path) -> str:
+    """SHA256 hash of file contents (first 16 hex chars)."""
+    if path.exists():
+        return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+    return ""
+
+
+def read_config(config_path: Path) -> dict:
+    """Read a config.yaml file."""
+    if config_path.exists():
+        with open(config_path) as f:
+            return yaml.safe_load(f) or {}
+    return {}
+
+
+def get_tab_name(tab_dir: Path) -> str:
+    """Resolve display name for a tab.
+
+    Priority:
+      1) tab-level config.yaml key `tab_name`
+      2) folder name without numeric prefix (legacy behavior)
+    """
+    cfg = read_config(tab_dir / 'config.yaml')
+    tab_name = cfg.get('tab_name')
+    if isinstance(tab_name, str) and tab_name.strip():
+        return tab_name.strip()
+    return strip_prefix(tab_dir.name)
+
+
+def write_config(config_path: Path, config: dict):
+    """Write config.yaml preserving key order."""
+    with open(config_path, 'w') as f:
+        yaml.dump(config, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
+
+
+def read_state(agent_path: Path) -> dict:
+    """Read .state file for an agent."""
+    state_path = agent_path / STATE_FILE
+    if state_path.exists():
+        with open(state_path) as f:
+            return yaml.safe_load(f) or {}
+    return {}
+
+
+def write_state(agent_path: Path, state: dict):
+    """Write .state file for an agent."""
+    state_path = agent_path / STATE_FILE
+    with open(state_path, 'w') as f:
+        yaml.dump(state, f, default_flow_style=False)
+
+
+def find_seed_template(project_dir: Path) -> Optional[Path]:
+    """Locate bundled working_agents seed template directory."""
+    script_path = Path(__file__).resolve()
+    candidates = [
+        script_path.parent / 'templates' / SEED_TEMPLATE_DIR,
+        script_path.parent.parent / 'templates' / SEED_TEMPLATE_DIR,
+        project_dir / 'templates' / SEED_TEMPLATE_DIR,
+    ]
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+def strip_session_ids(agents_dir: Path) -> int:
+    """Remove session_id from all config.yaml files under working_agents/."""
+    updated = 0
+    for cfg_path in agents_dir.rglob('config.yaml'):
+        cfg = read_config(cfg_path)
+        if not isinstance(cfg, dict):
+            continue
+        if 'session_id' in cfg:
+            cfg.pop('session_id', None)
+            write_config(cfg_path, cfg)
+            updated += 1
+    return updated
+
+
+def tmux_run(*args):
+    """Run a tmux command, return CompletedProcess."""
+    cmd = ['tmux'] + list(args)
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+
+
+def tmux_has_session(name: str) -> bool:
+    return tmux_run('has-session', '-t', name).returncode == 0
+
+
+def tmux_get_pane_base() -> int:
+    """Get tmux pane-base-index."""
+    r = tmux_run('show-option', '-gv', 'pane-base-index')
+    return int(r.stdout.strip()) if r.returncode == 0 else 0
+
+
+def pane_title(agent: Agent, tab_persona: str) -> str:
+    """Compute pane display title. 'Persona — Role' for AI agents, just name for cmd."""
+    if agent.type == 'cmd' or not tab_persona:
+        return agent.name
+    return f"{tab_persona} — {agent.name}"
+
+
+def agent_cwd(agent: Agent, project_dir: Path) -> str:
+    """Get the working directory for an agent. cmd -> project root, others -> agent folder."""
+    if agent.type == 'cmd':
+        return str(project_dir)
+    return str(agent.path)
+
+# ── Scanner ──────────────────────────────────────────────────────────────────
+
+def scan_tree(agents_dir: Path) -> list:
+    """Scan working_agents/ directory tree and return structured tabs."""
+    if not agents_dir.is_dir():
+        return []
+
+    tabs = []
+
+    for tab_dir in sorted(agents_dir.iterdir()):
+        if not tab_dir.is_dir() or tab_dir.name.startswith('.'):
+            continue
+
+        tab = Tab(name=get_tab_name(tab_dir), path=tab_dir,
+                  persona=extract_persona(tab_dir))
+
+        for pane_dir in sorted(tab_dir.iterdir()):
+            if not pane_dir.is_dir() or pane_dir.name.startswith('.'):
+                continue
+
+            config_path = pane_dir / 'config.yaml'
+
+            # Check for subdirectories (Level 3: rows in split pane)
+            subdirs = sorted([
+                d for d in pane_dir.iterdir()
+                if d.is_dir() and not d.name.startswith('.')
+            ])
+
+            if subdirs:
+                pane = Pane(name=strip_prefix(pane_dir.name), path=pane_dir)
+                for row_dir in subdirs:
+                    row_config_path = row_dir / 'config.yaml'
+                    config = read_config(row_config_path)
+                    agent = Agent(
+                        name=strip_prefix(row_dir.name),
+                        path=row_dir,
+                        config=config,
+                        config_hash=file_hash(row_config_path),
+                    )
+                    pane.rows.append(agent)
+                tab.panes.append(pane)
+            elif config_path.exists():
+                config = read_config(config_path)
+                agent = Agent(
+                    name=strip_prefix(pane_dir.name),
+                    path=pane_dir,
+                    config=config,
+                    config_hash=file_hash(config_path),
+                )
+                pane = Pane(
+                    name=strip_prefix(pane_dir.name),
+                    path=pane_dir,
+                    agent=agent,
+                )
+                tab.panes.append(pane)
+
+        if tab.panes:
+            tabs.append(tab)
+
+    return tabs
+
+
+def get_all_agents(tabs: list) -> list:
+    """Flatten tabs into (tab_name, display_name, agent) tuples."""
+    agents = []
+    for tab in tabs:
+        for pane in tab.panes:
+            if pane.is_split:
+                for row in pane.rows:
+                    agents.append((tab.name, f"{pane.name}/{row.name}", row))
+            elif pane.agent:
+                agents.append((tab.name, pane.name, pane.agent))
+    return agents
+
+
+def get_pane_mapping(tab: Tab, pane_base: int = 0) -> list:
+    """Map agents in a single tab to their tmux pane indices.
+
+    Returns list of (pane_idx, agent) tuples.
+
+    Layout algorithm:
+      1. Create N columns (one per level-2 dir) -> pane indices pane_base..pane_base+N-1
+      2. For split columns, vertical splits create new panes starting at pane_base+N
+    """
+    mapping = []
+    col_count = len(tab.panes)
+    next_extra = pane_base + col_count
+
+    for col_idx, pane in enumerate(tab.panes):
+        base_idx = pane_base + col_idx
+
+        if pane.is_split:
+            if pane.rows:
+                # First row keeps the column's original pane index
+                mapping.append((base_idx, pane.rows[0]))
+            # Additional rows get new sequential indices
+            for row_idx in range(1, len(pane.rows)):
+                mapping.append((next_extra, pane.rows[row_idx]))
+                next_extra += 1
+        elif pane.agent:
+            mapping.append((base_idx, pane.agent))
+
+    return mapping
+
+# ── Agent command builder ────────────────────────────────────────────────────
+
+def build_agent_command(agent: Agent) -> str:
+    """Build the shell command to launch an agent."""
+    if agent.type == 'claude':
+        cmd = 'unset CLAUDECODE && claude'
+        if agent.flags:
+            cmd += f' {agent.flags}'
+        if agent.session_id:
+            cmd += f" --resume '{agent.session_id}'"
+        return cmd
+
+    elif agent.type == 'codex':
+        parts = ['codex']
+        if agent.flags:
+            parts.extend(agent.flags.split())
+        if agent.model:
+            parts.extend(['--model', agent.model])
+        if agent.session_id:
+            parts.insert(1, 'resume')
+            parts.append(agent.session_id)
+        return ' '.join(parts)
+
+    elif agent.type == 'cmd':
+        return agent.cmd
+
+    return ''
+
+# ── tmux session builder ────────────────────────────────────────────────────
+
+def build_session(tabs: list, project_dir: Path) -> bool:
+    """Build tmux session from scanned tree. Returns True on success."""
+    if not tabs:
+        print(f"{RED}No tabs found in {AGENTS_DIR}/{NC}")
+        return False
+
+    pane_base = tmux_get_pane_base()
+    cmds = []
+
+    def first_agent_cwd(pane: Pane) -> str:
+        """CWD for the first agent in a pane."""
+        if pane.is_split and pane.rows:
+            return agent_cwd(pane.rows[0], project_dir)
+        elif pane.agent:
+            return agent_cwd(pane.agent, project_dir)
+        return str(project_dir)
+
+    border_fmt = "#{?pane_active,#[bold]#[fg=blue],#[dim]} #{T:pane_title} #[default]"
+
+    for tab_idx, tab in enumerate(tabs):
+        wt = f"{SESSION_NAME}:{tab.name}"
+
+        # Create window
+        if tab_idx == 0:
+            cwd = first_agent_cwd(tab.panes[0]) if tab.panes else str(project_dir)
+            cmds.append(['new-session', '-d', '-s', SESSION_NAME, '-n', tab.name, '-c', cwd])
+        else:
+            cwd = first_agent_cwd(tab.panes[0]) if tab.panes else str(project_dir)
+            cmds.append(['new-window', '-t', SESSION_NAME, '-n', tab.name, '-c', cwd])
+
+        # Pane border titles
+        cmds.append(['set-option', '-t', wt, 'pane-border-status', 'top'])
+        cmds.append(['set-option', '-t', wt, 'pane-border-format', border_fmt])
+
+        # Phase 1: Create columns (horizontal splits)
+        for col_idx in range(1, len(tab.panes)):
+            pane = tab.panes[col_idx]
+            cwd = first_agent_cwd(pane)
+            cmds.append(['split-window', '-h', '-t', wt, '-c', cwd])
+
+        # Apply even-horizontal layout
+        if len(tab.panes) > 1:
+            cmds.append(['select-layout', '-t', wt, 'even-horizontal'])
+
+        # Phase 2: Vertical splits for split panes
+        next_pane_idx = pane_base + len(tab.panes)
+        for col_idx, pane in enumerate(tab.panes):
+            if pane.is_split and len(pane.rows) > 1:
+                last_split = pane_base + col_idx
+                for row_idx in range(1, len(pane.rows)):
+                    row_agent = pane.rows[row_idx]
+                    cwd = agent_cwd(row_agent, project_dir)
+                    target = f"{wt}.{last_split}"
+                    cmds.append(['split-window', '-v', '-t', target, '-c', cwd])
+                    last_split = next_pane_idx
+                    next_pane_idx += 1
+
+        # Phase 3: Send commands and set pane titles
+        mapping = get_pane_mapping(tab, pane_base)
+        for pane_idx, agent in mapping:
+            pt = f"{wt}.{pane_idx}"
+            cmd = build_agent_command(agent)
+            if cmd:
+                cmds.append(['send-keys', '-t', pt, cmd, 'Enter'])
+            cmds.append(['select-pane', '-t', pt, '-T', pane_title(agent, tab.persona)])
+
+    # Print summary
+    print(f"{BOLD}{BLUE}Creating workspace '{SESSION_NAME}'...{NC}")
+    for tab in tabs:
+        pane_count = sum(len(p.rows) if p.is_split else 1 for p in tab.panes)
+        types = []
+        for p in tab.panes:
+            if p.is_split:
+                types.extend(r.type for r in p.rows)
+            elif p.agent:
+                types.append(p.agent.type)
+        print(f"  {GREEN}Tab:{NC} {tab.name} {DIM}({pane_count} panes: {', '.join(types)}){NC}")
+
+    # Execute tmux commands
+    for cmd_args in cmds:
+        result = tmux_run(*cmd_args)
+        if result.returncode != 0:
+            # Layout errors are non-fatal
+            if 'select-layout' in cmd_args:
+                continue
+            # set-option errors are non-fatal
+            if 'set-option' in cmd_args:
+                continue
+            print(f"  {YELLOW}Warning:{NC} tmux {' '.join(cmd_args[:2])}... -> {result.stderr.strip()}")
+
+    # Select first window
+    tmux_run('select-window', '-t', f"{SESSION_NAME}:{tabs[0].name}")
+
+    # Write state files for all agents
+    for tab in tabs:
+        mapping = get_pane_mapping(tab, pane_base)
+        for _, agent in mapping:
+            write_state(agent.path, {'config_hash': agent.config_hash})
+
+    print(f"{GREEN}Workspace '{SESSION_NAME}' created with {len(tabs)} tabs{NC}")
+    return True
+
+# ── Add single tab to existing session ───────────────────────────────────────
+
+def add_tab_to_session(tab: Tab, project_dir: Path, pane_base: int):
+    """Add a single tab to the existing tmux session."""
+    wt = f"{SESSION_NAME}:{tab.name}"
+
+    def first_cwd(pane: Pane) -> str:
+        if pane.is_split and pane.rows:
+            return agent_cwd(pane.rows[0], project_dir)
+        elif pane.agent:
+            return agent_cwd(pane.agent, project_dir)
+        return str(project_dir)
+
+    cwd = first_cwd(tab.panes[0]) if tab.panes else str(project_dir)
+    tmux_run('new-window', '-t', SESSION_NAME, '-n', tab.name, '-c', cwd)
+
+    border_fmt = "#{?pane_active,#[bold]#[fg=blue],#[dim]} #{T:pane_title} #[default]"
+    tmux_run('set-option', '-t', wt, 'pane-border-status', 'top')
+    tmux_run('set-option', '-t', wt, 'pane-border-format', border_fmt)
+
+    # Columns
+    for col_idx in range(1, len(tab.panes)):
+        pane = tab.panes[col_idx]
+        cwd = first_cwd(pane)
+        tmux_run('split-window', '-h', '-t', wt, '-c', cwd)
+
+    if len(tab.panes) > 1:
+        tmux_run('select-layout', '-t', wt, 'even-horizontal')
+
+    # Vertical splits
+    next_pane_idx = pane_base + len(tab.panes)
+    for col_idx, pane in enumerate(tab.panes):
+        if pane.is_split and len(pane.rows) > 1:
+            last_split = pane_base + col_idx
+            for row_idx in range(1, len(pane.rows)):
+                row_agent = pane.rows[row_idx]
+                cwd = agent_cwd(row_agent, project_dir)
+                tmux_run('split-window', '-v', '-t', f"{wt}.{last_split}", '-c', cwd)
+                last_split = next_pane_idx
+                next_pane_idx += 1
+
+    # Send commands and titles
+    mapping = get_pane_mapping(tab, pane_base)
+    for pane_idx, agt in mapping:
+        pt = f"{wt}.{pane_idx}"
+        cmd = build_agent_command(agt)
+        if cmd:
+            tmux_run('send-keys', '-t', pt, cmd, 'Enter')
+        tmux_run('select-pane', '-t', pt, '-T', pane_title(agt, tab.persona))
+        write_state(agt.path, {'config_hash': agt.config_hash})
+
+# ── Commands ─────────────────────────────────────────────────────────────────
+
+def cmd_open(project_dir: Path, agents_dir: Path):
+    """Open or attach to the workspace."""
+    if tmux_has_session(SESSION_NAME):
+        print(f"{GREEN}Attaching to workspace '{SESSION_NAME}'{NC}")
+        if os.environ.get('TMUX'):
+            tmux_run('switch-client', '-t', SESSION_NAME)
+        else:
+            os.execvp('tmux', ['tmux', 'attach-session', '-t', SESSION_NAME])
+        return
+
+    tabs = scan_tree(agents_dir)
+    if not tabs:
+        print(f"{RED}No agents found in {agents_dir}{NC}")
+        return
+
+    if build_session(tabs, project_dir):
+        if os.environ.get('TMUX'):
+            tmux_run('switch-client', '-t', SESSION_NAME)
+        else:
+            os.execvp('tmux', ['tmux', 'attach-session', '-t', SESSION_NAME])
+
+
+def cmd_save(project_dir: Path, agents_dir: Path):
+    """Save live session IDs to config.yaml files."""
+    if not tmux_has_session(SESSION_NAME):
+        print(f"{RED}Workspace '{SESSION_NAME}' is not running{NC}")
+        return
+
+    print(f"{BOLD}Saving workspace session IDs...{NC}")
+
+    tabs = scan_tree(agents_dir)
+    pane_base = tmux_get_pane_base()
+    pids_dir = Path.home() / '.claude' / 'pids'
+
+    saved = 0
+    skipped = 0
+
+    for tab in tabs:
+        mapping = get_pane_mapping(tab, pane_base)
+
+        for pane_idx, agt in mapping:
+            if agt.type not in ('claude', 'codex'):
+                continue
+
+            target = f"{SESSION_NAME}:{tab.name}.{pane_idx}"
+
+            # Get pane PID
+            result = tmux_run('display-message', '-t', target, '-p', '#{pane_pid}')
+            pane_pid = result.stdout.strip()
+
+            if not pane_pid:
+                skipped += 1
+                print(f"  {DIM}SKIP{NC} {tab.name}/{agt.name} (no pane PID)")
+                continue
+
+            session_id = None
+
+            if agt.type == 'claude':
+                session_id = _find_claude_session_id(pane_pid, pids_dir)
+            elif agt.type == 'codex':
+                session_id = _find_codex_session_id(pane_pid)
+
+            if session_id:
+                agt.config['session_id'] = session_id
+                config_path = agt.path / 'config.yaml'
+                write_config(config_path, agt.config)
+                write_state(agt.path, {'config_hash': file_hash(config_path)})
+                saved += 1
+                print(f"  {GREEN}SAVED{NC} {tab.name}/{agt.name} -> {session_id[:8]}...")
+            else:
+                skipped += 1
+                print(f"  {DIM}SKIP{NC} {tab.name}/{agt.name} (no session found)")
+
+    print(f"\n  Saved: {saved}, Skipped: {skipped}")
+
+
+def _find_claude_session_id(pane_pid: str, pids_dir: Path) -> Optional[str]:
+    """Find Claude session ID by walking from pane PID to child processes."""
+    uuid_re = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+
+    try:
+        # Find child processes of the pane shell
+        r = subprocess.run(
+            ['ps', '--ppid', pane_pid, '-o', 'pid=,comm='],
+            capture_output=True, text=True, timeout=5
+        )
+        claude_pid = None
+        for line in r.stdout.strip().split('\n'):
+            parts = line.split()
+            if len(parts) >= 2 and ('claude' in parts[1] or 'node' in parts[1]):
+                claude_pid = parts[0].strip()
+                break
+
+        if not claude_pid:
+            return None
+
+        # Check PID file directly
+        pidfile = pids_dir / claude_pid
+        if pidfile.exists():
+            sid = pidfile.read_text().strip()
+            if uuid_re.match(sid):
+                return sid
+
+        # Check child processes (claude spawns node)
+        try:
+            r2 = subprocess.run(
+                ['pgrep', '-P', claude_pid],
+                capture_output=True, text=True, timeout=5
+            )
+            for child_pid in r2.stdout.strip().split('\n'):
+                child_pid = child_pid.strip()
+                if child_pid:
+                    pidfile = pids_dir / child_pid
+                    if pidfile.exists():
+                        sid = pidfile.read_text().strip()
+                        if uuid_re.match(sid):
+                            return sid
+        except Exception:
+            pass
+
+    except Exception:
+        pass
+
+    return None
+
+
+def _find_codex_session_id(pane_pid: str) -> Optional[str]:
+    """Find Codex session ID from pane PID."""
+    uuid_re = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
+
+    try:
+        r = subprocess.run(
+            ['ps', '--ppid', pane_pid, '-o', 'pid=,args='],
+            capture_output=True, text=True, timeout=5
+        )
+        for line in r.stdout.strip().split('\n'):
+            parts = line.strip().split(None, 1)
+            if len(parts) >= 2 and 'codex' in parts[1]:
+                match = uuid_re.search(parts[1])
+                if match:
+                    return match.group(0)
+
+        # Fallback: check session_index.jsonl
+        session_index = Path.home() / '.codex' / 'session_index.jsonl'
+        if session_index.exists():
+            import json
+            lines = session_index.read_text().strip().split('\n')
+            if lines:
+                last = json.loads(lines[-1])
+                if 'session_id' in last:
+                    return last['session_id']
+    except Exception:
+        pass
+
+    return None
+
+
+def cmd_status(project_dir: Path, agents_dir: Path):
+    """Show status of all agents."""
+    tabs = scan_tree(agents_dir)
+
+    if not tabs:
+        print(f"{RED}No agents found in {agents_dir}{NC}")
+        return
+
+    session_running = tmux_has_session(SESSION_NAME)
+    pane_base = tmux_get_pane_base()
+
+    print(f"\n{BOLD}{BLUE}Workspace Agents{NC}  ", end="")
+    if session_running:
+        print(f"{GREEN}[running]{NC}")
+    else:
+        print(f"{DIM}[stopped]{NC}")
+    print()
+
+    for tab in tabs:
+        persona_str = f" {DIM}({tab.persona}){NC}" if tab.persona else ""
+        print(f"  {BOLD}{tab.name}{NC}{persona_str}")
+
+        mapping = get_pane_mapping(tab, pane_base)
+
+        for pane_idx, agt in mapping:
+            type_color = {
+                'claude': CYAN,
+                'codex': MAGENTA,
+                'cmd': YELLOW,
+            }.get(agt.type, NC)
+
+            sid_str = ""
+            if agt.session_id:
+                sid_str = f" {DIM}sid:{agt.session_id[:8]}...{NC}"
+
+            running_str = ""
+            if session_running:
+                target = f"{SESSION_NAME}:{tab.name}.{pane_idx}"
+                result = tmux_run('display-message', '-t', target, '-p', '#{pane_pid}')
+                if result.returncode == 0 and result.stdout.strip():
+                    running_str = f" {GREEN}*{NC}"
+                else:
+                    running_str = f" {RED}x{NC}"
+
+            display_name = pane_title(agt, tab.persona)
+
+            print(f"    {type_color}{agt.type:6s}{NC} {display_name}{sid_str}{running_str}")
+
+    print()
+
+
+def cmd_reload(project_dir: Path, agents_dir: Path):
+    """Re-scan tree, diff vs live tmux, apply changes."""
+    if not tmux_has_session(SESSION_NAME):
+        print(f"{YELLOW}Workspace not running. Use 'open' instead.{NC}")
+        return
+
+    pane_base = tmux_get_pane_base()
+
+    # Current state from tmux
+    current_windows = set()
+    result = tmux_run('list-windows', '-t', SESSION_NAME, '-F', '#{window_name}')
+    if result.returncode == 0:
+        for name in result.stdout.strip().split('\n'):
+            if name:
+                current_windows.add(name)
+
+    # Desired state from directory
+    tabs = scan_tree(agents_dir)
+    desired_tabs = {tab.name for tab in tabs}
+
+    new_tabs = desired_tabs - current_windows
+    removed_tabs = current_windows - desired_tabs
+    common_tabs = desired_tabs & current_windows
+
+    # Check for config changes in common tabs
+    changed_agents = []
+    for tab in tabs:
+        if tab.name in common_tabs:
+            mapping = get_pane_mapping(tab, pane_base)
+            for pane_idx, agt in mapping:
+                state = read_state(agt.path)
+                old_hash = state.get('config_hash', '')
+                if old_hash and old_hash != agt.config_hash:
+                    changed_agents.append((tab.name, agt))
+
+    # Check for structural changes (pane count mismatch)
+    structural_changes = []
+    for tab in tabs:
+        if tab.name in common_tabs:
+            r = tmux_run('list-panes', '-t', f"{SESSION_NAME}:{tab.name}", '-F', '#{pane_index}')
+            current_pane_count = len(r.stdout.strip().split('\n')) if r.returncode == 0 and r.stdout.strip() else 0
+            desired_pane_count = sum(len(p.rows) if p.is_split else 1 for p in tab.panes)
+            if current_pane_count != desired_pane_count:
+                structural_changes.append(tab)
+
+    # Check for order changes (pane titles vs desired agent order)
+    order_changes = []
+    for tab in tabs:
+        if tab.name in common_tabs and tab not in structural_changes:
+            # Get current pane titles from tmux
+            r = tmux_run('list-panes', '-t', f"{SESSION_NAME}:{tab.name}", '-F', '#{pane_title}')
+            if r.returncode == 0 and r.stdout.strip():
+                current_titles = [t.strip() for t in r.stdout.strip().split('\n') if t.strip()]
+            else:
+                continue
+
+            # Get desired order from scan
+            mapping = get_pane_mapping(tab, pane_base)
+            desired_titles = [pane_title(agt, tab.persona) for _, agt in mapping]
+
+            if current_titles != desired_titles:
+                order_changes.append(tab)
+
+    if not new_tabs and not removed_tabs and not changed_agents and not structural_changes and not order_changes:
+        print(f"{GREEN}No changes detected.{NC}")
+        return
+
+    # Print summary
+    print(f"\n{BOLD}Reload changes detected:{NC}")
+
+    for name in sorted(new_tabs):
+        tab = next(t for t in tabs if t.name == name)
+        pane_count = sum(len(p.rows) if p.is_split else 1 for p in tab.panes)
+        print(f"  {GREEN}+ TAB{NC} \"{name}\" ({pane_count} panes)")
+
+    for name in sorted(removed_tabs):
+        print(f"  {RED}- TAB{NC} \"{name}\"")
+
+    for tab in structural_changes:
+        print(f"  {YELLOW}~ REBUILD TAB{NC} \"{tab.name}\" (pane structure changed)")
+
+    for tab in order_changes:
+        mapping = get_pane_mapping(tab, pane_base)
+        desired_names = [pane_title(agt, tab.persona) for _, agt in mapping]
+        print(f"  {YELLOW}~ REORDER TAB{NC} \"{tab.name}\" (new order: {' | '.join(desired_names)})")
+
+    for tab_name, agt in changed_agents:
+        if not any(t.name == tab_name for t in structural_changes):
+            print(f"  {YELLOW}~ RESTART{NC} {tab_name}/{agt.name} (config changed)")
+
+    print()
+
+    try:
+        answer = input("Apply? [y/N] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return
+
+    if answer != 'y':
+        print("Cancelled.")
+        return
+
+    # Apply: save sessions of agents being affected, then modify tmux
+
+    # Save sessions before removing tabs
+    if removed_tabs:
+        print(f"  {DIM}Saving sessions of removed tabs...{NC}")
+        pids_dir = Path.home() / '.claude' / 'pids'
+        for name in removed_tabs:
+            # Try to save sessions before killing
+            r = tmux_run('list-panes', '-t', f"{SESSION_NAME}:{name}", '-F', '#{pane_index} #{pane_pid}')
+            if r.returncode == 0:
+                for line in r.stdout.strip().split('\n'):
+                    parts = line.strip().split()
+                    if len(parts) >= 2:
+                        sid = _find_claude_session_id(parts[1], pids_dir)
+                        if sid:
+                            print(f"    {DIM}Session {sid[:8]}... preserved in config{NC}")
+
+    # Remove tabs
+    for name in removed_tabs:
+        print(f"  {RED}Removing{NC} tab \"{name}\"")
+        tmux_run('kill-window', '-t', f"{SESSION_NAME}:{name}")
+
+    # Add new tabs
+    for name in sorted(new_tabs):
+        tab = next(t for t in tabs if t.name == name)
+        print(f"  {GREEN}Adding{NC} tab \"{name}\"")
+        add_tab_to_session(tab, project_dir, pane_base)
+
+    # Rebuild tabs with structural changes
+    for tab in structural_changes:
+        print(f"  {YELLOW}Rebuilding{NC} tab \"{tab.name}\"")
+        tmux_run('kill-window', '-t', f"{SESSION_NAME}:{tab.name}")
+        add_tab_to_session(tab, project_dir, pane_base)
+
+    # Rebuild tabs with order changes
+    for tab in order_changes:
+        print(f"  {YELLOW}Reordering{NC} tab \"{tab.name}\"")
+        tmux_run('kill-window', '-t', f"{SESSION_NAME}:{tab.name}")
+        add_tab_to_session(tab, project_dir, pane_base)
+
+    # Restart agents with config changes (only in tabs not already rebuilt)
+    rebuilt_tab_names = {t.name for t in structural_changes} | {t.name for t in order_changes}
+    for tab_name, agt in changed_agents:
+        if tab_name in rebuilt_tab_names:
+            continue
+        matching_tab = next((t for t in tabs if t.name == tab_name), None)
+        if not matching_tab:
+            continue
+        mapping = get_pane_mapping(matching_tab, pane_base)
+        for pane_idx, mapped_agt in mapping:
+            if mapped_agt is agt:
+                target = f"{SESSION_NAME}:{tab_name}.{pane_idx}"
+                print(f"  {YELLOW}Restarting{NC} {tab_name}/{agt.name}")
+                # Send Ctrl-C to kill current process
+                tmux_run('send-keys', '-t', target, 'C-c', '')
+                time.sleep(0.5)
+                tmux_run('send-keys', '-t', target, 'exit', 'Enter')
+                time.sleep(0.3)
+                # Relaunch
+                cmd = build_agent_command(agt)
+                if cmd:
+                    tmux_run('send-keys', '-t', target, cmd, 'Enter')
+                write_state(agt.path, {'config_hash': agt.config_hash})
+                break
+
+    print(f"\n{GREEN}Reload complete.{NC}")
+
+
+def cmd_recover(project_dir: Path, agents_dir: Path):
+    """Kill session and rebuild from config.yamls (with --resume)."""
+    if tmux_has_session(SESSION_NAME):
+        print(f"{YELLOW}Killing existing workspace session...{NC}")
+        tmux_run('kill-session', '-t', SESSION_NAME)
+
+    print(f"{BOLD}Rebuilding workspace from config.yaml files (with --resume)...{NC}")
+
+    tabs = scan_tree(agents_dir)
+    if not tabs:
+        print(f"{RED}No agents found in {agents_dir}{NC}")
+        return
+
+    if build_session(tabs, project_dir):
+        if os.environ.get('TMUX'):
+            tmux_run('switch-client', '-t', SESSION_NAME)
+        else:
+            os.execvp('tmux', ['tmux', 'attach-session', '-t', SESSION_NAME])
+
+
+def cmd_help():
+    """Show help text."""
+    print(f"""{BOLD}workspace_agents{NC} - Agent-based workspace manager
+
+{BOLD}Usage:{NC}
+  workspace_agents              Scan + open (or attach if running)
+  workspace_agents open         Scan directory tree, build tmux session
+  workspace_agents create       Create default working_agents tree (if missing)
+  workspace_agents save         Save live session IDs to config.yaml files
+  workspace_agents reload       Re-scan tree, diff vs live, apply changes
+  workspace_agents recover      Kill session, rebuild with --resume
+  workspace_agents status       Show all agents, types, session state
+  workspace_agents help         Show this help
+
+{BOLD}Directory Convention:{NC}
+  working_agents/
+    Level 1: folders = TABS     (sorted by name)
+    Level 2: folders = PANES    (columns, left to right)
+    Level 3: folders = ROWS     (vertical split within a column)
+
+{BOLD}Workspace Targeting (required):{NC}
+  Run commands from a directory that contains {AGENTS_DIR}/
+  Required file: {AGENTS_DIR}/{WORKSPACE_CONFIG_FILE}
+    tmux_session: agents_my_workspace
+
+{BOLD}Config per agent:{NC} config.yaml
+  type: claude | codex | cmd
+  session_id: "uuid"            (managed by save/recover)
+  flags: "--flag"               (for type: claude)
+  cmd: lazygit                  (for type: cmd)
+  model: o3                     (for type: codex)
+  approval_mode: full-auto      (for type: codex)
+
+{BOLD}CLAUDE.md Inheritance:{NC}
+  Claude Code inherits CLAUDE.md from cwd up to git root.
+  Launch from agent folder picks up agent + tab + project CLAUDE.md.
+
+{BOLD}Examples:{NC}
+  workspace_agents create       # Create default tree
+  workspace_agents              # Open the workspace
+  workspace_agents status       # Check agent states
+  workspace_agents save         # Persist session IDs
+  workspace_agents recover      # Rebuild after crash
+  workspace_agents reload       # Apply directory changes
+""")
+
+
+def cmd_create(project_dir: Path, agents_dir: Path):
+    """Create default working_agents tree from bundled template."""
+    if agents_dir.exists() and any(agents_dir.iterdir()):
+        print(f"{YELLOW}{AGENTS_DIR}/ already exists and is not empty:{NC} {agents_dir}")
+        print(f"{DIM}Skipping create to avoid overwriting existing workspace.{NC}")
+        return
+
+    seed_dir = find_seed_template(project_dir)
+    if not seed_dir:
+        print(f"{RED}Cannot find seed template '{SEED_TEMPLATE_DIR}'.{NC}")
+        print(f"{DIM}Expected near workspace_agents script or project templates/.{NC}")
+        sys.exit(1)
+
+    agents_dir.mkdir(parents=True, exist_ok=True)
+
+    # Copy root-level files (e.g. CLAUDE.md)
+    for root_file in seed_dir.iterdir():
+        if root_file.is_file():
+            shutil.copy2(root_file, agents_dir / root_file.name)
+
+    copied_tabs = 0
+    for src_name, dst_name in DEFAULT_TAB_RENAMES:
+        src_tab = seed_dir / src_name
+        if not src_tab.is_dir():
+            print(f"{YELLOW}Missing source tab in seed:{NC} {src_name}")
+            continue
+        dst_tab = agents_dir / dst_name
+        shutil.copytree(src_tab, dst_tab)
+        copied_tabs += 1
+
+    # Ensure comms tree exists for inbox tooling
+    (agents_dir / '.comms' / 'inbox').mkdir(parents=True, exist_ok=True)
+    (agents_dir / '.comms' / 'archive').mkdir(parents=True, exist_ok=True)
+    (agents_dir / '.comms' / 'system').mkdir(parents=True, exist_ok=True)
+
+    stripped = strip_session_ids(agents_dir)
+
+    session_name = default_session_name(project_dir)
+    workspace_cfg = agents_dir / WORKSPACE_CONFIG_FILE
+    write_config(workspace_cfg, {'tmux_session': session_name})
+
+    print(f"{GREEN}Created default {AGENTS_DIR} tree{NC} in {agents_dir}")
+    print(f"  Tabs copied: {copied_tabs}")
+    print(f"  session_id removed from {stripped} config(s)")
+    print(f"  tmux_session: {session_name} ({workspace_cfg.name})")
+
+# ── Main ─────────────────────────────────────────────────────────────────────
+
+def main():
+    command = sys.argv[1] if len(sys.argv) >= 2 else 'open'
+
+    if command in ('help', '--help', '-h'):
+        cmd_help()
+        return
+
+    valid_commands = {'create', 'open', 'save', 'reload', 'recover', 'status'}
+    if command not in valid_commands:
+        print(f"{RED}Unknown command: {command}{NC}")
+        cmd_help()
+        sys.exit(1)
+
+    project_dir, agents_dir = resolve_workspace_paths(command)
+
+    if command == 'create':
+        cmd_create(project_dir, agents_dir)
+        return
+
+    session_name = load_tmux_session_name(agents_dir)
+    global SESSION_NAME
+    SESSION_NAME = session_name
+
+    if command == 'open':
+        cmd_open(project_dir, agents_dir)
+    elif command == 'save':
+        cmd_save(project_dir, agents_dir)
+    elif command == 'reload':
+        cmd_reload(project_dir, agents_dir)
+    elif command == 'recover':
+        cmd_recover(project_dir, agents_dir)
+    elif command == 'status':
+        cmd_status(project_dir, agents_dir)
+
+
+if __name__ == '__main__':
+    main()
