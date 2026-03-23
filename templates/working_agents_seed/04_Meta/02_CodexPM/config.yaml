@@ -1,4 +1,0 @@
-type: codex
-session_id: ""
-model: o3
-flags: "--dangerously-bypass-approvals-and-sandbox"

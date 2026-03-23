@@ -47,11 +47,11 @@ WORKSPACE_CONFIG_FILE = "config.yamls"
 
 # Default create layout mapping (source tab -> destination tab)
 DEFAULT_TAB_RENAMES = [
-    ("04_Meta", "01_Alfred"),
-    ("05_Meta2", "02_Picard"),
-    ("03_Deployment", "03_Scotty"),
-    ("02_Developer", "04_Spock"),
-    ("01_Auditor", "05_Threepio"),
+    ("01_Threepio", "01_Threepio"),
+    ("02_Spock", "02_Spock"),
+    ("03_Scotty", "03_Scotty"),
+    ("04_Alfred", "04_Alfred"),
+    ("05_Picard", "05_Picard"),
     ("06_Inbox", "06_Inbox"),
 ]
 
