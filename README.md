@@ -93,6 +93,41 @@ This tool creates the team. [comms-for-agents](https://github.com/josemlopez/com
 3. Install the comms skill from comms-for-agents
 4. Agents can now send messages, close tasks, and coordinate
 
+## Running this for real
+
+The directory convention and the tmux layout are the easy half. These are the
+things that only show up after months of a team running every day, and they are
+the reason the conventions look the way they do.
+
+**Continuity is the whole problem.** An agent that forgets is a demo. Each
+agent's directory is its home, so give it a `STATE.md` it rewrites at every
+checkpoint and a `journal/` it appends to on every wake, and make reading them
+the first thing it does. Capability was never the hard part; a memory you can
+audit and roll back is.
+
+**A pane is not a heartbeat.** An agent only works while something wakes it. A
+workspace with no scheduled tick is a chat window with extra steps, so decide
+early who wakes each agent and how often, and write it down next to the agent
+rather than in your head.
+
+**Never hand-edit a live `config.yaml`.** Use `workspace_agents save`. The
+session holds ids the file does not know about yet, and editing underneath a
+running session is how you lose a resume.
+
+**A message can be read and still look unread.** If your agents talk to each
+other, they need an acknowledgement path, not just a delivery path. Otherwise
+queues fill with things that were already handled, and a queue nobody trusts is
+a queue nobody reads.
+
+**One human gate on anything that leaves the box.** Agents can write freely
+inside their own tree. Anything outbound, a published page, an email, a commit
+to someone else's repo, waits for a person. The gate is what makes the rest of
+the freedom affordable.
+
+**The status line is the interface.** One sentence per agent of what it is doing
+right now, written by the agent itself, makes a team of a dozen readable at a
+glance. Without it you are reading logs to answer "is anything happening".
+
 ## Branches
 
 | Branch | Description |
